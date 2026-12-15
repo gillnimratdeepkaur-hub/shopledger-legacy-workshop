@@ -5,6 +5,7 @@ var pricing = require('../lib/pricing');
 var coupons = require('../lib/coupons');
 var orders = require('../lib/orders');
 var ledger = require('../lib/ledger');
+var tax = require('../lib/tax');
 
 var router = express.Router();
 
@@ -31,8 +32,11 @@ router.post('/orders', function (req, res) {
   var body = req.body || {};
   var items = [];
 
-  if (!body.items || !body.items.length) {
+  if (!Array.isArray(body.items) || !body.items.length) {
     return res.status(400).json({ error: 'Pick at least one item to place an order' });
+  }
+  if (body.items.some(function (item) { return !item || typeof item !== 'object'; })) {
+    return res.status(400).json({ error: 'Order items must be valid objects' });
   }
 
   for (var i = 0; i < body.items.length; i++) {
@@ -40,8 +44,10 @@ router.post('/orders', function (req, res) {
     if (!p) {
       return res.status(400).json({ error: 'Unknown product ID ' + body.items[i].id });
     }
-    var q = parseInt(body.items[i].qty, 10);
-    if (!q || q < 1) q = 1;
+    var q = Number(body.items[i].qty);
+    if (!Number.isInteger(q) || q < 1) {
+      return res.status(400).json({ error: 'Each item quantity must be a positive whole number' });
+    }
 
     // Note: hsn is stored on line items; tax slab is resolved via lib/tax.js
     items.push({
@@ -49,6 +55,7 @@ router.post('/orders', function (req, res) {
       sku: p.sku,
       name: p.name,
       hsn: p.hsn,
+      gstRate: tax.getRateForItem(p),
       price: p.price,
       qty: q
     });
@@ -69,9 +76,19 @@ router.post('/orders', function (req, res) {
   }
 
   var totals = pricing.computeTotals(items, rawCoupon);
-  var paymentMode = (body.paymentMode || 'cash').toLowerCase();
-  var customerName = (body.customer || '').trim() || 'Walk-in';
-  var customerId = body.customerId ? Number(body.customerId) : null;
+  var paymentMode = body.paymentMode == null ? 'cash' : String(body.paymentMode).toLowerCase();
+  if (['cash', 'upi', 'khata'].indexOf(paymentMode) === -1) {
+    return res.status(400).json({ error: 'Unsupported payment mode' });
+  }
+  var status = body.status || 'completed';
+  if (['completed', 'pending'].indexOf(status) === -1) {
+    return res.status(400).json({ error: 'Unsupported order status' });
+  }
+  var customerName = typeof body.customer === 'string' ? body.customer.trim() || 'Walk-in' : 'Walk-in';
+  var customerId = body.customerId != null && body.customerId !== '' ? Number(body.customerId) : null;
+  if (customerId !== null && (!Number.isInteger(customerId) || !ledger.findCustomer(db, customerId))) {
+    return res.status(400).json({ error: 'Customer account not found' });
+  }
 
   if (customerId) {
     var custObj = ledger.findCustomer(db, customerId);
@@ -96,7 +113,7 @@ router.post('/orders', function (req, res) {
     customer: customerName,
     customerId: customerId,
     paymentMode: paymentMode,
-    status: body.status || 'completed',
+    status: status,
     items: items,
     coupon: rawCoupon,
     subtotal: totals.subtotal,
